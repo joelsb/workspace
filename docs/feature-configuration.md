@@ -176,6 +176,9 @@ When a feature group is disabled:
 - `gmail.send`
 - `gmail.createDraft`
 - `gmail.sendDraft`
+- `gmail.updateDraft`
+- `gmail.deleteDraft`
+- `gmail.listDrafts`
 - `gmail.createLabel`
 
 ### `people.read`

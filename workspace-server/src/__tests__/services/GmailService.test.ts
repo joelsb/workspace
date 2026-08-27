@@ -1529,6 +1529,285 @@ describe('GmailService', () => {
     });
   });
 
+  describe('updateDraft', () => {
+    beforeEach(() => {
+      (MimeHelper.createMimeMessage as jest.Mock) = jest
+        .fn()
+        .mockReturnValue('base64encodedmessage');
+      (MimeHelper.createMimeMessageWithAttachments as jest.Mock) = jest
+        .fn()
+        .mockReturnValue('base64encodedmessage-with-attachments');
+    });
+
+    it('should update a draft in place, preserving its existing thread', async () => {
+      mockGmailAPI.users.drafts.get.mockResolvedValue({
+        data: { id: 'r123', message: { id: 'msg1', threadId: 'thread1' } },
+      });
+      mockGmailAPI.users.threads.get.mockResolvedValue({
+        data: {
+          messages: [
+            {
+              payload: {
+                headers: [
+                  { name: 'Message-ID', value: '<original@mail.gmail.com>' },
+                ],
+              },
+            },
+          ],
+        },
+      });
+      mockGmailAPI.users.drafts.update.mockResolvedValue({
+        data: {
+          id: 'r123',
+          message: { id: 'msg2', threadId: 'thread1', labelIds: ['DRAFT'] },
+        },
+      });
+
+      const result = await gmailService.updateDraft({
+        draftId: 'r123',
+        to: 'recipient@example.com',
+        subject: 'Re: Original Subject',
+        body: 'Revised body',
+      });
+
+      // The caller passed no threadId, so it must be read from the draft.
+      expect(mockGmailAPI.users.drafts.get).toHaveBeenCalledWith({
+        userId: 'me',
+        id: 'r123',
+        format: 'minimal',
+      });
+
+      // Reply headers must be rebuilt from that thread.
+      expect(MimeHelper.createMimeMessage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          inReplyTo: '<original@mail.gmail.com>',
+          references: '<original@mail.gmail.com>',
+        }),
+      );
+
+      // Same draft id, same thread: an in-place update, not a new draft.
+      expect(mockGmailAPI.users.drafts.update).toHaveBeenCalledWith({
+        userId: 'me',
+        id: 'r123',
+        requestBody: {
+          message: {
+            raw: 'base64encodedmessage',
+            threadId: 'thread1',
+          },
+        },
+      });
+      expect(mockGmailAPI.users.drafts.create).not.toHaveBeenCalled();
+
+      const response = JSON.parse(result.content[0].text);
+      expect(response.status).toBe('draft_updated');
+      expect(response.id).toBe('r123');
+      expect(response.message.threadId).toBe('thread1');
+    });
+
+    it('should use an explicit threadId without re-fetching the draft', async () => {
+      mockGmailAPI.users.threads.get.mockResolvedValue({
+        data: { messages: [] },
+      });
+      mockGmailAPI.users.drafts.update.mockResolvedValue({
+        data: { id: 'r123', message: { id: 'msg2', threadId: 'threadX' } },
+      });
+
+      await gmailService.updateDraft({
+        draftId: 'r123',
+        to: 'recipient@example.com',
+        subject: 'S',
+        body: 'B',
+        threadId: 'threadX',
+      });
+
+      expect(mockGmailAPI.users.drafts.get).not.toHaveBeenCalled();
+      expect(mockGmailAPI.users.drafts.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          requestBody: {
+            message: { raw: 'base64encodedmessage', threadId: 'threadX' },
+          },
+        }),
+      );
+    });
+
+    it('should update a standalone draft that has no thread', async () => {
+      mockGmailAPI.users.drafts.get.mockResolvedValue({
+        data: { id: 'r999', message: { id: 'msg9' } },
+      });
+      mockGmailAPI.users.drafts.update.mockResolvedValue({
+        data: { id: 'r999', message: { id: 'msg9b' } },
+      });
+
+      await gmailService.updateDraft({
+        draftId: 'r999',
+        to: 'recipient@example.com',
+        subject: 'S',
+        body: 'B',
+      });
+
+      expect(mockGmailAPI.users.threads.get).not.toHaveBeenCalled();
+      expect(mockGmailAPI.users.drafts.update).toHaveBeenCalledWith({
+        userId: 'me',
+        id: 'r999',
+        requestBody: { message: { raw: 'base64encodedmessage' } },
+      });
+    });
+
+    it('should reject invalid recipients before calling the API', async () => {
+      const result = await gmailService.updateDraft({
+        draftId: 'r123',
+        to: 'not-an-email',
+        subject: 'S',
+        body: 'B',
+      });
+
+      expect(mockGmailAPI.users.drafts.update).not.toHaveBeenCalled();
+      const response = JSON.parse(result.content[0].text);
+      expect(response.error).toBe('Invalid email address format');
+    });
+
+    it('should handle update errors', async () => {
+      mockGmailAPI.users.drafts.get.mockRejectedValue(
+        new Error('Requested entity was not found.'),
+      );
+
+      const result = await gmailService.updateDraft({
+        draftId: 'msg-not-draft-id',
+        to: 'recipient@example.com',
+        subject: 'S',
+        body: 'B',
+      });
+
+      const response = JSON.parse(result.content[0].text);
+      expect(response.error).toBe('Requested entity was not found.');
+    });
+  });
+
+  describe('deleteDraft', () => {
+    it('should delete a draft and verify it is gone by re-fetching', async () => {
+      mockGmailAPI.users.drafts.delete.mockResolvedValue({});
+      // A genuinely deleted draft must 404 on the follow-up get.
+      mockGmailAPI.users.drafts.get.mockRejectedValue(
+        new Error('Requested entity was not found.'),
+      );
+
+      const result = await gmailService.deleteDraft({ draftId: 'r123' });
+
+      expect(mockGmailAPI.users.drafts.delete).toHaveBeenCalledWith({
+        userId: 'me',
+        id: 'r123',
+      });
+      expect(mockGmailAPI.users.drafts.get).toHaveBeenCalledWith({
+        userId: 'me',
+        id: 'r123',
+        format: 'minimal',
+      });
+
+      const response = JSON.parse(result.content[0].text);
+      expect(response.status).toBe('deleted_permanently');
+      expect(response.verified).toBe(true);
+    });
+
+    it('should report the delete as unconfirmed when the draft is still readable', async () => {
+      // This is the trashed-not-deleted case: the call succeeds but the draft
+      // still answers get, and still renders inside its Gmail thread.
+      mockGmailAPI.users.drafts.delete.mockResolvedValue({});
+      mockGmailAPI.users.drafts.get.mockResolvedValue({
+        data: { id: 'r123', message: { id: 'msg1', threadId: 'thread1' } },
+      });
+
+      const result = await gmailService.deleteDraft({ draftId: 'r123' });
+
+      const response = JSON.parse(result.content[0].text);
+      expect(response.verified).toBe(false);
+      expect(response.status).toBe('delete_unconfirmed_draft_still_readable');
+    });
+
+    it('should handle delete errors', async () => {
+      mockGmailAPI.users.drafts.delete.mockRejectedValue(
+        new Error('Requested entity was not found.'),
+      );
+
+      const result = await gmailService.deleteDraft({ draftId: 'bogus' });
+
+      const response = JSON.parse(result.content[0].text);
+      expect(response.error).toBe('Requested entity was not found.');
+    });
+  });
+
+  describe('listDrafts', () => {
+    it('should list drafts with draftId, messageId and threadId per row', async () => {
+      mockGmailAPI.users.drafts.list.mockResolvedValue({
+        data: {
+          drafts: [
+            { id: 'r1', message: { id: 'msg1', threadId: 'thread1' } },
+            { id: 'r2', message: { id: 'msg2', threadId: 'thread2' } },
+          ],
+          nextPageToken: 'next-token',
+          resultSizeEstimate: 2,
+        },
+      });
+
+      const result = await gmailService.listDrafts({});
+
+      expect(mockGmailAPI.users.drafts.list).toHaveBeenCalledWith({
+        userId: 'me',
+        maxResults: 100,
+        pageToken: undefined,
+        q: undefined,
+        includeSpamTrash: false,
+      });
+
+      const response = JSON.parse(result.content[0].text);
+      expect(response.drafts).toEqual([
+        { draftId: 'r1', messageId: 'msg1', threadId: 'thread1' },
+        { draftId: 'r2', messageId: 'msg2', threadId: 'thread2' },
+      ]);
+      expect(response.nextPageToken).toBe('next-token');
+    });
+
+    it('should pass includeSpamTrash through so trashed drafts are visible', async () => {
+      mockGmailAPI.users.drafts.list.mockResolvedValue({
+        data: { drafts: [{ id: 'r1', message: { id: 'm1', threadId: 't1' } }] },
+      });
+
+      await gmailService.listDrafts({
+        includeSpamTrash: true,
+        maxResults: 5,
+        pageToken: 'tok',
+        query: 'subject:test',
+      });
+
+      expect(mockGmailAPI.users.drafts.list).toHaveBeenCalledWith({
+        userId: 'me',
+        maxResults: 5,
+        pageToken: 'tok',
+        q: 'subject:test',
+        includeSpamTrash: true,
+      });
+    });
+
+    it('should handle an empty draft list', async () => {
+      mockGmailAPI.users.drafts.list.mockResolvedValue({ data: {} });
+
+      const result = await gmailService.listDrafts();
+
+      const response = JSON.parse(result.content[0].text);
+      expect(response.drafts).toEqual([]);
+    });
+
+    it('should handle list errors', async () => {
+      mockGmailAPI.users.drafts.list.mockRejectedValue(
+        new Error('Insufficient Permission'),
+      );
+
+      const result = await gmailService.listDrafts({});
+
+      const response = JSON.parse(result.content[0].text);
+      expect(response.error).toBe('Insufficient Permission');
+    });
+  });
+
   describe('listLabels', () => {
     it('should list all labels', async () => {
       const mockLabels = [
