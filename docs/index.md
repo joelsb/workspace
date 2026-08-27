@@ -87,6 +87,10 @@ The extension provides the following tools:
 - `gmail.send`: Send an email message.
 - `gmail.createDraft`: Create a draft email message.
 - `gmail.sendDraft`: Send a previously created draft email.
+- `gmail.updateDraft`: Replace the content of an existing draft in place,
+  keeping its draft ID and thread.
+- `gmail.deleteDraft`: Permanently delete a draft (not the same as trashing it).
+- `gmail.listDrafts`: List drafts, mapping draft ID to message ID and thread ID.
 - `gmail.listLabels`: List all Gmail labels in the user's mailbox.
 - `gmail.createLabel`: Create a new Gmail label.
 

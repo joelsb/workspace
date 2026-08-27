@@ -12,6 +12,7 @@ import { logToFile } from '../utils/logger';
 import { MimeHelper } from '../utils/MimeHelper';
 import {
   GMAIL_SEARCH_MAX_RESULTS,
+  GMAIL_DRAFTS_LIST_MAX_RESULTS,
   GMAIL_BATCH_MODIFY_MAX_IDS,
   GMAIL_NO_LABEL_CHANGES_MESSAGE,
 } from '../utils/constants';
@@ -84,6 +85,10 @@ type SendEmailParams = {
 type CreateDraftParams = SendEmailParams & {
   threadId?: string;
   attachments?: AttachmentInput[];
+};
+
+type UpdateDraftParams = CreateDraftParams & {
+  draftId: string;
 };
 
 interface GmailAttachment {
@@ -574,17 +579,150 @@ export class GmailService {
     }
   };
 
-  public createDraft = async ({
-    to,
-    subject,
-    body,
-    cc,
-    bcc,
-    replyTo,
-    isHtml = false,
-    threadId,
-    attachments,
-  }: CreateDraftParams) => {
+  /**
+   * Builds the raw MIME message for a draft, shared by createDraft and
+   * updateDraft. When `threadId` is given, the last message in that thread
+   * supplies the In-Reply-To / References headers so the draft keeps nesting
+   * inside the conversation.
+   */
+  private async composeDraftMime(
+    gmail: gmail_v1.Gmail,
+    {
+      to,
+      subject,
+      body,
+      cc,
+      bcc,
+      replyTo,
+      isHtml = false,
+      threadId,
+      attachments,
+    }: CreateDraftParams,
+  ): Promise<string> {
+    // If threadId is provided, fetch the last message to get reply headers
+    let inReplyTo: string | undefined;
+    let references: string | undefined;
+    if (threadId) {
+      try {
+        const threadResponse = await gmail.users.threads.get({
+          userId: 'me',
+          id: threadId,
+          format: 'metadata',
+          metadataHeaders: ['Message-ID', 'References'],
+        });
+        const messages = threadResponse.data.messages || [];
+        if (messages.length > 0) {
+          const lastMessage = messages[messages.length - 1];
+          const headers = lastMessage.payload?.headers || [];
+          const messageIdHeader = headers.find(
+            (h) => h.name?.toLowerCase() === 'message-id',
+          );
+          const referencesHeader = headers.find(
+            (h) => h.name?.toLowerCase() === 'references',
+          );
+          if (messageIdHeader?.value) {
+            inReplyTo = messageIdHeader.value;
+            const previousReferences = referencesHeader?.value || '';
+            references = previousReferences
+              ? `${previousReferences} ${messageIdHeader.value}`
+              : messageIdHeader.value;
+          }
+        }
+      } catch (threadError) {
+        logToFile(
+          `Warning: Could not fetch thread ${threadId} for reply headers: ${threadError}`,
+        );
+      }
+    }
+
+    // Create MIME message
+    if (attachments && attachments.length > 0) {
+      // Validate all paths are absolute and check file sizes before reading anything
+      const attachmentSizes = await Promise.all(
+        attachments.map(async (att) => {
+          if (!path.isAbsolute(att.filePath)) {
+            throw new Error(
+              `Attachment filePath must be an absolute path: ${att.filePath}`,
+            );
+          }
+
+          let stats;
+          try {
+            stats = await fs.stat(att.filePath);
+          } catch (statError) {
+            throw new Error(
+              `Could not access attachment file ${att.filePath}: ${statError instanceof Error ? statError.message : String(statError)}`,
+            );
+          }
+
+          if (!stats.isFile()) {
+            throw new Error(`Attachment path is not a file: ${att.filePath}`);
+          }
+
+          return stats.size;
+        }),
+      );
+      const totalSize = attachmentSizes.reduce((sum, size) => sum + size, 0);
+      assertWithinAttachmentSizeLimit(totalSize);
+
+      // Read each file from disk
+      const resolvedAttachments = await Promise.all(
+        attachments.map(async (att) => {
+          let content: Buffer;
+          try {
+            content = await fs.readFile(att.filePath);
+          } catch (readError) {
+            throw new Error(
+              `Could not read attachment file ${att.filePath}: ${readError instanceof Error ? readError.message : String(readError)}`,
+            );
+          }
+          return {
+            // `||` (not `??`) so empty strings also fall back to defaults —
+            // an empty filename or MIME type is invalid in MIME headers.
+            filename: att.filename || path.basename(att.filePath),
+            content,
+            contentType: att.mimeType || getMimeTypeFromExtension(att.filePath),
+          };
+        }),
+      );
+
+      // The stat-based check above is a pre-flight guard so oversized files
+      // are rejected before being read into memory, but a file can change
+      // between stat and read (TOCTOU). Re-check against the bytes actually
+      // read so the size cap is authoritative.
+      assertWithinAttachmentSizeLimit(
+        resolvedAttachments.reduce((sum, att) => sum + att.content.length, 0),
+      );
+
+      return MimeHelper.createMimeMessageWithAttachments({
+        to: Array.isArray(to) ? to.join(', ') : to,
+        subject,
+        body,
+        cc: cc ? (Array.isArray(cc) ? cc.join(', ') : cc) : undefined,
+        bcc: bcc ? (Array.isArray(bcc) ? bcc.join(', ') : bcc) : undefined,
+        replyTo,
+        inReplyTo,
+        references,
+        isHtml,
+        attachments: resolvedAttachments,
+      });
+    }
+
+    return MimeHelper.createMimeMessage({
+      to: Array.isArray(to) ? to.join(', ') : to,
+      subject,
+      body,
+      cc: cc ? (Array.isArray(cc) ? cc.join(', ') : cc) : undefined,
+      bcc: bcc ? (Array.isArray(bcc) ? bcc.join(', ') : bcc) : undefined,
+      replyTo,
+      isHtml,
+      inReplyTo,
+      references,
+    });
+  }
+
+  public createDraft = async (params: CreateDraftParams) => {
+    const { to, subject, cc, bcc, replyTo, threadId } = params;
     try {
       // Validate email addresses
       const validationError = this.validateEmailAddresses({
@@ -600,130 +738,7 @@ export class GmailService {
       logToFile(`Creating draft - to: ${to}, subject: ${subject}`);
 
       const gmail = await this.getGmailClient();
-
-      // If threadId is provided, fetch the last message to get reply headers
-      let inReplyTo: string | undefined;
-      let references: string | undefined;
-      if (threadId) {
-        try {
-          const threadResponse = await gmail.users.threads.get({
-            userId: 'me',
-            id: threadId,
-            format: 'metadata',
-            metadataHeaders: ['Message-ID', 'References'],
-          });
-          const messages = threadResponse.data.messages || [];
-          if (messages.length > 0) {
-            const lastMessage = messages[messages.length - 1];
-            const headers = lastMessage.payload?.headers || [];
-            const messageIdHeader = headers.find(
-              (h) => h.name?.toLowerCase() === 'message-id',
-            );
-            const referencesHeader = headers.find(
-              (h) => h.name?.toLowerCase() === 'references',
-            );
-            if (messageIdHeader?.value) {
-              inReplyTo = messageIdHeader.value;
-              const previousReferences = referencesHeader?.value || '';
-              references = previousReferences
-                ? `${previousReferences} ${messageIdHeader.value}`
-                : messageIdHeader.value;
-            }
-          }
-        } catch (threadError) {
-          logToFile(
-            `Warning: Could not fetch thread ${threadId} for reply headers: ${threadError}`,
-          );
-        }
-      }
-
-      // Create MIME message
-      let mimeMessage: string;
-
-      if (attachments && attachments.length > 0) {
-        // Validate all paths are absolute and check file sizes before reading anything
-        const attachmentSizes = await Promise.all(
-          attachments.map(async (att) => {
-            if (!path.isAbsolute(att.filePath)) {
-              throw new Error(
-                `Attachment filePath must be an absolute path: ${att.filePath}`,
-              );
-            }
-
-            let stats;
-            try {
-              stats = await fs.stat(att.filePath);
-            } catch (statError) {
-              throw new Error(
-                `Could not access attachment file ${att.filePath}: ${statError instanceof Error ? statError.message : String(statError)}`,
-              );
-            }
-
-            if (!stats.isFile()) {
-              throw new Error(`Attachment path is not a file: ${att.filePath}`);
-            }
-
-            return stats.size;
-          }),
-        );
-        const totalSize = attachmentSizes.reduce((sum, size) => sum + size, 0);
-        assertWithinAttachmentSizeLimit(totalSize);
-
-        // Read each file from disk
-        const resolvedAttachments = await Promise.all(
-          attachments.map(async (att) => {
-            let content: Buffer;
-            try {
-              content = await fs.readFile(att.filePath);
-            } catch (readError) {
-              throw new Error(
-                `Could not read attachment file ${att.filePath}: ${readError instanceof Error ? readError.message : String(readError)}`,
-              );
-            }
-            return {
-              // `||` (not `??`) so empty strings also fall back to defaults —
-              // an empty filename or MIME type is invalid in MIME headers.
-              filename: att.filename || path.basename(att.filePath),
-              content,
-              contentType:
-                att.mimeType || getMimeTypeFromExtension(att.filePath),
-            };
-          }),
-        );
-
-        // The stat-based check above is a pre-flight guard so oversized files
-        // are rejected before being read into memory, but a file can change
-        // between stat and read (TOCTOU). Re-check against the bytes actually
-        // read so the size cap is authoritative.
-        assertWithinAttachmentSizeLimit(
-          resolvedAttachments.reduce((sum, att) => sum + att.content.length, 0),
-        );
-
-        mimeMessage = MimeHelper.createMimeMessageWithAttachments({
-          to: Array.isArray(to) ? to.join(', ') : to,
-          subject,
-          body,
-          cc: cc ? (Array.isArray(cc) ? cc.join(', ') : cc) : undefined,
-          bcc: bcc ? (Array.isArray(bcc) ? bcc.join(', ') : bcc) : undefined,
-          replyTo,
-          inReplyTo,
-          references,
-          isHtml,
-          attachments: resolvedAttachments,
-        });
-      } else {
-        mimeMessage = MimeHelper.createMimeMessage({
-          to: Array.isArray(to) ? to.join(', ') : to,
-          subject,
-          body,
-          cc: cc ? (Array.isArray(cc) ? cc.join(', ') : cc) : undefined,
-          bcc: bcc ? (Array.isArray(bcc) ? bcc.join(', ') : bcc) : undefined,
-          replyTo,
-          isHtml,
-          inReplyTo,
-          references,
-        });
-      }
+      const mimeMessage = await this.composeDraftMime(gmail, params);
 
       const response = await gmail.users.drafts.create({
         userId: 'me',
@@ -795,6 +810,185 @@ export class GmailService {
       };
     } catch (error) {
       return this.handleError(error, 'gmail.sendDraft');
+    }
+  };
+
+  public updateDraft = async (params: UpdateDraftParams) => {
+    const { draftId, to, subject, cc, bcc, replyTo } = params;
+    try {
+      // Validate email addresses
+      const validationError = this.validateEmailAddresses({
+        to,
+        cc,
+        bcc,
+        replyTo,
+      });
+      if (validationError) {
+        return validationError;
+      }
+
+      logToFile(`Updating draft ${draftId} - to: ${to}, subject: ${subject}`);
+
+      const gmail = await this.getGmailClient();
+
+      // Carry the existing draft's threadId when the caller did not pass one.
+      // Dropping it detaches the reply from its conversation, which is exactly
+      // the nesting loss that create-a-new-draft workarounds cause.
+      let threadId = params.threadId;
+      if (!threadId) {
+        const existing = await gmail.users.drafts.get({
+          userId: 'me',
+          id: draftId,
+          format: 'minimal',
+        });
+        threadId = existing.data.message?.threadId ?? undefined;
+      }
+
+      const mimeMessage = await this.composeDraftMime(gmail, {
+        ...params,
+        threadId,
+      });
+
+      const response = await gmail.users.drafts.update({
+        userId: 'me',
+        id: draftId,
+        requestBody: {
+          message: {
+            raw: mimeMessage,
+            ...(threadId && { threadId }),
+          },
+        },
+      });
+
+      logToFile(`Draft updated successfully: ${response.data.id}`);
+
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: JSON.stringify(
+              {
+                id: response.data.id,
+                message: {
+                  id: response.data.message?.id,
+                  threadId: response.data.message?.threadId,
+                  labelIds: response.data.message?.labelIds,
+                },
+                status: 'draft_updated',
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    } catch (error) {
+      return this.handleError(error, 'gmail.updateDraft');
+    }
+  };
+
+  public deleteDraft = async ({ draftId }: { draftId: string }) => {
+    try {
+      logToFile(`Deleting draft: ${draftId}`);
+
+      const gmail = await this.getGmailClient();
+      await gmail.users.drafts.delete({
+        userId: 'me',
+        id: draftId,
+      });
+
+      // A 204 is not proof. Moving a draft to TRASH also succeeds while the
+      // draft keeps rendering in the thread, so confirm by re-fetching: a
+      // genuinely deleted draft must fail the follow-up get.
+      let verified = false;
+      try {
+        await gmail.users.drafts.get({
+          userId: 'me',
+          id: draftId,
+          format: 'minimal',
+        });
+      } catch {
+        verified = true;
+      }
+
+      logToFile(
+        `Draft ${draftId} delete verified: ${verified ? 'gone' : 'STILL PRESENT'}`,
+      );
+
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: JSON.stringify(
+              {
+                id: draftId,
+                verified,
+                status: verified
+                  ? 'deleted_permanently'
+                  : 'delete_unconfirmed_draft_still_readable',
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    } catch (error) {
+      return this.handleError(error, 'gmail.deleteDraft');
+    }
+  };
+
+  public listDrafts = async ({
+    maxResults = GMAIL_DRAFTS_LIST_MAX_RESULTS,
+    pageToken,
+    query,
+    includeSpamTrash = false,
+  }: {
+    maxResults?: number;
+    pageToken?: string;
+    query?: string;
+    includeSpamTrash?: boolean;
+  } = {}) => {
+    try {
+      logToFile(
+        `Listing drafts - maxResults: ${maxResults}, includeSpamTrash: ${includeSpamTrash}`,
+      );
+
+      const gmail = await this.getGmailClient();
+      const response = await gmail.users.drafts.list({
+        userId: 'me',
+        maxResults,
+        pageToken,
+        q: query,
+        includeSpamTrash,
+      });
+
+      const drafts = response.data.drafts || [];
+
+      logToFile(`Found ${drafts.length} drafts`);
+
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: JSON.stringify(
+              {
+                drafts: drafts.map((draft) => ({
+                  draftId: draft.id,
+                  messageId: draft.message?.id,
+                  threadId: draft.message?.threadId,
+                })),
+                nextPageToken: response.data.nextPageToken,
+                resultSizeEstimate: response.data.resultSizeEstimate,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    } catch (error) {
+      return this.handleError(error, 'gmail.listDrafts');
     }
   };
 

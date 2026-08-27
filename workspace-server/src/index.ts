@@ -20,7 +20,10 @@ import { PeopleService } from './services/PeopleService';
 import { SlidesService, PREDEFINED_LAYOUTS } from './services/SlidesService';
 import { SheetsService } from './services/SheetsService';
 import { TasksService } from './services/TasksService';
-import { GMAIL_SEARCH_MAX_RESULTS } from './utils/constants';
+import {
+  GMAIL_SEARCH_MAX_RESULTS,
+  GMAIL_DRAFTS_LIST_MAX_RESULTS,
+} from './utils/constants';
 import { gmailAttachmentSchema } from './utils/validation';
 
 import { setLoggingEnabled, logToFile } from './utils/logger';
@@ -1736,6 +1739,85 @@ System labels that can be modified:
       },
     },
     gmailService.sendDraft,
+  );
+
+  registerTool(
+    'gmail.updateDraft',
+    {
+      description:
+        'Replace the content of an existing draft in place, keeping the same draft ID and staying in the same thread. Prefer this over creating a second draft when revising: two live drafts on one thread make Gmail render neither of them.',
+      inputSchema: {
+        draftId: z
+          .string()
+          .describe(
+            'The ID of the draft to update. This is the "r"-prefixed draft ID returned by gmail.createDraft or gmail.listDrafts, NOT the message ID.',
+          ),
+        ...emailComposeSchema,
+        threadId: z
+          .string()
+          .optional()
+          .describe(
+            "The thread ID the draft belongs to. When omitted, the existing draft's thread is preserved automatically.",
+          ),
+        attachments: z
+          .array(gmailAttachmentSchema)
+          .optional()
+          .describe(
+            'Files to attach to the updated draft. The update replaces the whole message, so any attachment that should survive must be listed again. Each entry must reference an absolute local path.',
+          ),
+      },
+    },
+    gmailService.updateDraft,
+  );
+
+  registerTool(
+    'gmail.deleteDraft',
+    {
+      description:
+        'Permanently delete a draft. This is not the same as trashing it: a trashed draft keeps its DRAFT label and keeps rendering inside the Gmail thread, so only this call actually removes it. Deletion is verified by re-fetching the draft.',
+      inputSchema: {
+        draftId: z
+          .string()
+          .describe(
+            'The ID of the draft to delete. This is the "r"-prefixed draft ID returned by gmail.createDraft or gmail.listDrafts, NOT the message ID.',
+          ),
+      },
+    },
+    gmailService.deleteDraft,
+  );
+
+  registerTool(
+    'gmail.listDrafts',
+    {
+      description:
+        'List drafts in the user\'s mailbox. Each row maps draftId to messageId and threadId, which is the only way to tell whether a thread already holds a live draft. Set includeSpamTrash to also reveal trashed drafts, which a "in:draft" search hides.',
+      inputSchema: {
+        maxResults: z
+          .number()
+          .optional()
+          .describe(
+            `Maximum number of drafts to return (default: ${GMAIL_DRAFTS_LIST_MAX_RESULTS}).`,
+          ),
+        pageToken: z
+          .string()
+          .optional()
+          .describe('Token for the next page of results.'),
+        query: z
+          .string()
+          .optional()
+          .describe(
+            'Only return drafts matching this query (same syntax as the Gmail search box).',
+          ),
+        includeSpamTrash: z
+          .boolean()
+          .optional()
+          .describe(
+            'Include drafts from SPAM and TRASH (default: false). Trashed drafts still render in their thread, so include them when diagnosing draft debris.',
+          ),
+      },
+      ...readOnlyToolProps,
+    },
+    gmailService.listDrafts,
   );
 
   registerTool(
